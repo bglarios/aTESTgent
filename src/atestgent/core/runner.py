@@ -1,3 +1,4 @@
+import re
 from typing import List, Optional
 from atestgent.adapters.base import TestManagerAdapter
 from atestgent.core.executor import BaseStepExecutor, DefaultStepExecutor
@@ -28,6 +29,19 @@ class TestAgentRunner:
         self.evidence_manager = evidence_manager or EvidenceManager()
         self.executor = executor or DefaultStepExecutor()
 
+    @staticmethod
+    def _case_folder_name(test_case: TestCase) -> str:
+        """Deriva el nombre de carpeta de evidencias desde el titulo corto del caso.
+
+        Ejemplo: 'TC01_Seleccion de vuelos' -> 'TC01'. Si el primer token no
+        parece un codigo de caso (letras+digitos, ej. TC01, TC-001), se usa el ID.
+        """
+        if test_case.title:
+            short = re.split(r"[_\s]", test_case.title.strip(), maxsplit=1)[0]
+            if re.match(r"^[A-Za-z]{0,6}-?\d", short):
+                return short
+        return str(test_case.id)
+
     def run_test_case(
         self, test_case: TestCase, execution_id: Optional[str] = None
     ) -> TestExecutionSummary:
@@ -41,6 +55,9 @@ class TestAgentRunner:
         has_failure = False
         has_blocked = False
 
+        # Las evidencias se agrupan por el titulo corto del caso (ej. TC01)
+        evidence_folder = self._case_folder_name(test_case)
+
         for step in test_case.steps:
             # 1. Ejecutar el paso mediante el executor
             exec_data = self.executor.execute(step)
@@ -51,7 +68,7 @@ class TestAgentRunner:
             if exec_data.log_content:
                 log_evd = self.evidence_manager.save_text_evidence(
                     execution_id=run_id,
-                    test_case_id=test_case.id,
+                    test_case_id=evidence_folder,
                     step_number=step.step_number,
                     content=exec_data.log_content,
                     filename=f"step_{step.step_number}_log.txt",
@@ -63,7 +80,7 @@ class TestAgentRunner:
             if exec_data.screenshot_bytes:
                 img_evd = self.evidence_manager.save_bytes_evidence(
                     execution_id=run_id,
-                    test_case_id=test_case.id,
+                    test_case_id=evidence_folder,
                     step_number=step.step_number,
                     data=exec_data.screenshot_bytes,
                     filename=f"step_{step.step_number}_screenshot.png",
