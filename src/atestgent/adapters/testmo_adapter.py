@@ -245,7 +245,7 @@ class TestmoAdapter(TestManagerAdapter):
         testmo_steps_payload = [
             {
                 "status_id": TESTMO_STATUS_MAP.get(s.status, 2),
-                "notes": f"Paso {s.step_number}: {s.actual_result}",
+                "comment": f"Paso {s.step_number}: {s.actual_result}",
             }
             for s in step_results
         ]
@@ -255,6 +255,15 @@ class TestmoAdapter(TestManagerAdapter):
             test_id = self._case_to_test.get(execution_id, {}).get(str(test_case_id))
             if test_id:
                 endpoint = f"/runs/{execution_id}/tests/{test_id}/results"
+
+                # 1) Publicar resultado con las evidencias adjuntas (multipart).
+                #    La API de Testmo no admite combinar custom_steps + files en un
+                #    mismo request, por lo que se publican dos resultados: primero
+                #    el de adjuntos y despues el JSON con el detalle por paso.
+                self._post_attachments_result(execution_id, endpoint, tc_data, testmo_status_id)
+
+                # 2) Publicar resultado JSON con estados por paso (queda como el
+                #    resultado mas reciente del test en Testmo).
                 payload = {
                     "status_id": testmo_status_id,
                     "comment": comment or f"Ejecución automatizada por aTESTgent - Estado: {overall_status.value}",
@@ -278,6 +287,60 @@ class TestmoAdapter(TestManagerAdapter):
             step_results=step_results,
             completed_at=datetime.now(timezone.utc),
         )
+
+    def _post_attachments_result(
+        self,
+        execution_id: str,
+        endpoint: str,
+        tc_data: Dict[str, Any],
+        status_id: int,
+    ) -> None:
+        """Publica un resultado multipart con las evidencias de los pasos adjuntas."""
+        evidences = tc_data.get("evidences", [])
+        if not evidences:
+            return
+
+        files_payload = []
+        opened_files = []
+        try:
+            for item in evidences:
+                evidence: Evidence = item["evidence"]
+                path = Path(evidence.file_path)
+                if not path.is_file():
+                    continue
+                fh = open(path, "rb")
+                opened_files.append(fh)
+                mime = "image/png" if path.suffix.lower() == ".png" else "application/octet-stream"
+                filename = f"step_{item['step_number']}_{path.name}"
+                files_payload.append(("attachment", (filename, fh, mime)))
+
+            if not files_payload:
+                return
+
+            # La sesion fuerza Content-Type: application/json; multipart requiere
+            # que requests genere la cabecera con boundary, por eso se usa una
+            # peticion directa con solo las cabeceras necesarias.
+            headers = {
+                "Authorization": f"Bearer {self.api_key}",
+                "Accept": "application/json",
+            }
+            resp = requests.post(
+                f"{self.base_url}/api/v1{endpoint}",
+                headers=headers,
+                files=files_payload,
+                data={
+                    "status_id": str(status_id),
+                    "comment": "Evidencias de ejecucion por paso (aTESTgent)",
+                },
+                timeout=60,
+            )
+            if resp.status_code not in (200, 201):
+                print(f"[!] Aviso: subida de adjuntos a Testmo devolvio {resp.status_code}: {resp.text[:200]}")
+        except Exception as exc:
+            print(f"[!] Aviso al subir adjuntos a Testmo: {exc}")
+        finally:
+            for fh in opened_files:
+                fh.close()
 
     def get_execution_summary(
         self, execution_id: str, test_case_id: str

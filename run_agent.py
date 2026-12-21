@@ -24,7 +24,7 @@ def load_env_file(env_file: str = ".env") -> None:
 load_env_file()
 
 from atestgent.adapters import LocalMockTestManager, TestmoAdapter
-from atestgent.core import DefaultStepExecutor, TestAgentRunner
+from atestgent.core import BrowserStepExecutor, DefaultStepExecutor, TestAgentRunner
 from atestgent.evidence import EvidenceManager
 from atestgent.models import ExecutionStatus
 from atestgent.parser import TestManualParser
@@ -90,46 +90,75 @@ def main():
         default=None,
         help="Simula intencionalmente un fallo en el numero de paso indicado (para pruebas de robustez)",
     )
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        help="Ejecuta los pasos en un navegador web real (Playwright) y captura pantallazos reales",
+    )
+    parser.add_argument(
+        "--base-url",
+        type=str,
+        default="https://www.aireuropa.com",
+        help="URL base de la web bajo prueba cuando se usa --browser",
+    )
+    parser.add_argument(
+        "--headful",
+        action="store_true",
+        help="Muestra la ventana del navegador durante la ejecucion (por defecto headless)",
+    )
 
     args = parser.parse_args()
 
     evidence_mgr = EvidenceManager(base_dir="executions")
-    executor = DefaultStepExecutor(simulate_failure_at_step=args.fail_step)
+
+    if args.browser:
+        if BrowserStepExecutor is None:
+            print("[!] Playwright no esta instalado. Ejecuta: pip install playwright && playwright install")
+            sys.exit(2)
+        print(f"[i] Ejecutor de navegador real activado (base: {args.base_url})")
+        executor = BrowserStepExecutor(base_url=args.base_url, headless=not args.headful)
+    else:
+        executor = DefaultStepExecutor(simulate_failure_at_step=args.fail_step)
 
     all_passed = True
 
-    if args.testmo_case:
-        print(f"[*] Modo Testmo (Opción B) seleccionado.")
-        print(f"[*] Consultando Caso ID '{args.testmo_case}' en Proyecto ID '{args.project_id}'...")
-        if args.mock or not os.getenv("TESTMO_API_KEY"):
-            print("[i] Utilizando modo simulado de Testmo (Mock)...")
-            mock_mode = True
-        else:
-            print(f"[i] Conectando a Testmo en: {os.getenv('TESTMO_URL')}")
-            mock_mode = False
+    try:
+        if args.testmo_case:
+            print(f"[*] Modo Testmo (Opción B) seleccionado.")
+            print(f"[*] Consultando Caso ID '{args.testmo_case}' en Proyecto ID '{args.project_id}'...")
+            if args.mock or not os.getenv("TESTMO_API_KEY"):
+                print("[i] Utilizando modo simulado de Testmo (Mock)...")
+                mock_mode = True
+            else:
+                print(f"[i] Conectando a Testmo en: {os.getenv('TESTMO_URL')}")
+                mock_mode = False
 
-        adapter = TestmoAdapter(project_id=args.project_id, mock_mode=mock_mode)
-        runner = TestAgentRunner(adapter=adapter, evidence_manager=evidence_mgr, executor=executor)
+            adapter = TestmoAdapter(project_id=args.project_id, mock_mode=mock_mode)
+            runner = TestAgentRunner(adapter=adapter, evidence_manager=evidence_mgr, executor=executor)
 
-        summary = runner.run_testmo_case(case_id=args.testmo_case)
-        print_summary(summary)
-        if summary.overall_status != ExecutionStatus.PASSED:
-            all_passed = False
-
-    elif args.manual:
-        print(f"[*] Modo Manual Local seleccionado: {args.manual}")
-        manual_path = Path(args.manual)
-        manual = TestManualParser.parse_file(manual_path)
-        print(f"[i] Manual cargado: '{manual.title}' (v{manual.version}) con {len(manual.test_cases)} casos.")
-
-        adapter = LocalMockTestManager(export_dir="executions/reports")
-        runner = TestAgentRunner(adapter=adapter, evidence_manager=evidence_mgr, executor=executor)
-
-        summaries = runner.run_test_manual(manual)
-        for summary in summaries:
+            summary = runner.run_testmo_case(case_id=args.testmo_case)
             print_summary(summary)
             if summary.overall_status != ExecutionStatus.PASSED:
                 all_passed = False
+
+        elif args.manual:
+            print(f"[*] Modo Manual Local seleccionado: {args.manual}")
+            manual_path = Path(args.manual)
+            manual = TestManualParser.parse_file(manual_path)
+            print(f"[i] Manual cargado: '{manual.title}' (v{manual.version}) con {len(manual.test_cases)} casos.")
+
+            adapter = LocalMockTestManager(export_dir="executions/reports")
+            runner = TestAgentRunner(adapter=adapter, evidence_manager=evidence_mgr, executor=executor)
+
+            summaries = runner.run_test_manual(manual)
+            for summary in summaries:
+                print_summary(summary)
+                if summary.overall_status != ExecutionStatus.PASSED:
+                    all_passed = False
+    finally:
+        cleanup = getattr(executor, "cleanup", None)
+        if callable(cleanup):
+            cleanup()
 
     sys.exit(0 if all_passed else 1)
 
