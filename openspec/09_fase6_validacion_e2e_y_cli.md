@@ -33,7 +33,7 @@ El agente genera una traza visual estructurada en consola:
   - Acción ejecutada.
   - Resultado real obtenido.
   - Evidencias capturadas (capturas de pantalla, logs).
-- Resumen final consolidado de la corrida.
+- Resumen final consolidado de la ejecución.
 
 ---
 

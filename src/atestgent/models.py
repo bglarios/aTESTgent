@@ -64,7 +64,7 @@ class StepExecutionResult(BaseModel):
 
 class TestExecutionSummary(BaseModel):
     __test__ = False
-    execution_id: str = Field(..., description="Identificador de la corrida/ejecucion en el gestor")
+    execution_id: str = Field(..., description="Identificador de la ejecucion en el gestor")
     test_case_id: str = Field(..., description="ID del caso de prueba ejecutado")
     overall_status: ExecutionStatus = Field(..., description="Estado consolidado del caso")
     step_results: List[StepExecutionResult] = Field(default_factory=list)

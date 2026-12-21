@@ -130,7 +130,7 @@ class TestAgentRunner:
         """Ejecuta todos los casos contenidos en un manual de pruebas."""
         tc_ids = [tc.id for tc in manual.test_cases]
         run_id = self.adapter.create_execution(
-            summary=f"Corrida del Manual: {manual.title} (v{manual.version})",
+            summary=f"Ejecución del Manual: {manual.title} (v{manual.version})",
             test_case_ids=tc_ids,
         )
 

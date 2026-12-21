@@ -74,7 +74,7 @@ TESTMO_PROJECT_ID=1
 1. **Obtención del caso y sus pasos:**
    - `GET /api/v1/projects/{project_id}/cases/{case_id}`
    - Extrae campos personalizados (`custom_steps` o estructura de pasos nativa de Testmo con `step`, `expected`).
-2. **Creación de Corrida de Prueba (Run):**
+2. **Creación de Ejecución de Prueba (Run):**
    - `POST /api/v1/projects/{project_id}/runs`
    - Payload: `{"name": "aTESTgent Execution Run", "source": "automation"}`
 3. **Publicación de resultados con pasos y evidencias:**

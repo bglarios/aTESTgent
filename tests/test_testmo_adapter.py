@@ -24,7 +24,7 @@ def test_testmo_adapter_mock_mode(tmp_path):
     assert "login" in tc.steps[0].action.lower()
 
     # 2. Crear ejecucion
-    run_id = adapter.create_execution(summary="Corrida Automatizada Testmo", test_case_ids=["101"])
+    run_id = adapter.create_execution(summary="Ejecución Automatizada Testmo", test_case_ids=["101"])
     assert run_id.startswith("TESTMO-RUN-")
 
     # 3. Registrar pasos

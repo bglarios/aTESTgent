@@ -82,7 +82,7 @@ D:\1. Cellst\20261221_aTESTgent\
    - `comment`: Comentarios u observaciones adicionales.
 
 8. **`TestExecutionSummary`:**
-   - `execution_id`: ID de la corrida de pruebas en el gestor.
+   - `execution_id`: ID de la ejecución de pruebas en el gestor.
    - `test_case_id`: Caso evaluado.
    - `overall_status`: Estado consolidado.
    - `step_results`: Lista de `StepExecutionResult`.
