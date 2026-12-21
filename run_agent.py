@@ -30,6 +30,13 @@ from atestgent.models import ExecutionStatus
 from atestgent.parser import TestManualParser
 
 
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
 def print_banner():
     print("\n" + "=" * 60)
     print("        aTESTgent - Agente de Pruebas y Evidencias")

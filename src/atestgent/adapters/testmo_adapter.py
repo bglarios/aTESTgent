@@ -176,6 +176,9 @@ class TestmoAdapter(TestManagerAdapter):
             "name": summary,
             "source": "aTESTgent Automation",
         }
+        case_ids = [int(tc) for tc in test_case_ids if str(tc).isdigit()]
+        if case_ids:
+            payload["case_ids"] = case_ids
         res = self._request("POST", endpoint, json=payload)
         run_obj = res.get("result", res)
         run_id = str(run_obj.get("id", f"RUN-{datetime.now().strftime('%Y%m%d%H%M%S')}"))
