@@ -25,6 +25,8 @@ venv/
 .venv/
 env/
 .env
+*KEY*
+*key*
 
 # Testing & Coverage
 .pytest_cache/

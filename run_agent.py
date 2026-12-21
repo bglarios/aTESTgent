@@ -6,6 +6,23 @@ from pathlib import Path
 # Asegurar que el modulo src/atestgent este en sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
+
+def load_env_file(env_file: str = ".env") -> None:
+    """Carga variables desde .env si existe."""
+    p = Path(env_file)
+    if p.exists():
+        try:
+            for line in p.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ[k.strip()] = v.strip().strip('"').strip("'")
+        except Exception:
+            pass
+
+
+load_env_file()
+
 from atestgent.adapters import LocalMockTestManager, TestmoAdapter
 from atestgent.core import DefaultStepExecutor, TestAgentRunner
 from atestgent.evidence import EvidenceManager

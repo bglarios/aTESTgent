@@ -3,9 +3,9 @@ from atestgent.models import Evidence, EvidenceType, ExecutionStatus, StepExecut
 
 
 def test_testmo_status_mapping():
-    assert TESTMO_STATUS_MAP[ExecutionStatus.PASSED] == 1
-    assert TESTMO_STATUS_MAP[ExecutionStatus.FAILED] == 2
-    assert TESTMO_STATUS_MAP[ExecutionStatus.BLOCKED] == 3
+    assert TESTMO_STATUS_MAP[ExecutionStatus.PASSED] == 2
+    assert TESTMO_STATUS_MAP[ExecutionStatus.FAILED] == 3
+    assert TESTMO_STATUS_MAP[ExecutionStatus.BLOCKED] == 5
 
 
 def test_testmo_adapter_mock_mode(tmp_path):
