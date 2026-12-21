@@ -1,0 +1,25 @@
+[project]
+name = "atestgent"
+version = "0.1.0"
+description = "Agente para ejecucion, registro y gestion de pruebas paso a paso en gestores de prueba"
+authors = [
+    { name = "aTESTgent Team" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

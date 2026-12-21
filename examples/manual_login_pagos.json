@@ -1,0 +1,36 @@
+{
+  "id": "MAN-001-JSON",
+  "title": "Manual de Pruebas de Autenticacion y Pagos (JSON)",
+  "version": "1.0",
+  "test_cases": [
+    {
+      "id": "TC-AUTH-01",
+      "title": "Inicio de sesion exitoso con credenciales validas",
+      "description": "Validar que un usuario registrado pueda acceder a la plataforma.",
+      "preconditions": [
+        "El usuario testuser@example.com existe en la base de datos.",
+        "El servicio de autenticacion esta activo."
+      ],
+      "steps": [
+        {
+          "step_number": 1,
+          "action": "Acceder a la URL de login",
+          "test_data": "url: /login",
+          "expected_result": "Formulario de inicio de sesion desplegado"
+        },
+        {
+          "step_number": 2,
+          "action": "Introducir correo electronico y contrasena",
+          "test_data": "user: testuser@example.com, pass: P@ssw0rd2026",
+          "expected_result": "Campos rellenados correctamente"
+        },
+        {
+          "step_number": 3,
+          "action": "Hacer clic en el boton 'Iniciar Sesion'",
+          "test_data": null,
+          "expected_result": "Redireccion al Dashboard principal y sesion iniciada"
+        }
+      ]
+    }
+  ]
+}
