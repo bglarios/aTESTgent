@@ -265,6 +265,12 @@ class TestmoAdapter(TestManagerAdapter):
                 except Exception as exc:
                     print(f"[!] Aviso al publicar resultado en Testmo: {exc}")
 
+            # Cerrar la ejecucion (Test Run) en Testmo
+            try:
+                self._request("PATCH", f"/projects/{self.project_id}/runs/{execution_id}", json={"is_closed": True})
+            except Exception:
+                pass
+
         return TestExecutionSummary(
             execution_id=execution_id,
             test_case_id=str(test_case_id),
