@@ -92,6 +92,11 @@ def main():
         help="Ejecuta en modo simulado/mock sin requerir conexion real a Testmo",
     )
     parser.add_argument(
+        "--upload",
+        action="store_true",
+        help="Publica resultados y evidencias en Testmo (por defecto desactivado: solo lectura)",
+    )
+    parser.add_argument(
         "--fail-step",
         type=int,
         default=None,
@@ -139,8 +144,14 @@ def main():
             else:
                 print(f"[i] Conectando a Testmo en: {os.getenv('TESTMO_URL')}")
                 mock_mode = False
+                if not args.upload:
+                    print("[i] Modo sin subida: no se crearan ejecuciones ni resultados en Testmo")
 
-            adapter = TestmoAdapter(project_id=args.project_id, mock_mode=mock_mode)
+            adapter = TestmoAdapter(
+                project_id=args.project_id,
+                mock_mode=mock_mode,
+                upload_results=args.upload,
+            )
             runner = TestAgentRunner(adapter=adapter, evidence_manager=evidence_mgr, executor=executor)
 
             summary = runner.run_testmo_case(case_id=args.testmo_case)

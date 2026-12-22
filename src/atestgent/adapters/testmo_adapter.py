@@ -48,11 +48,14 @@ class TestmoAdapter(TestManagerAdapter):
         api_key: Optional[str] = None,
         project_id: Optional[str | int] = None,
         mock_mode: bool = False,
+        upload_results: bool = True,
     ):
         self.base_url = (base_url or os.getenv("TESTMO_URL", "")).rstrip("/")
         self.api_key = api_key or os.getenv("TESTMO_API_KEY", "")
         self.project_id = project_id or os.getenv("TESTMO_PROJECT_ID", "1")
         self.mock_mode = mock_mode
+        # Si es False, se consultan casos pero no se crean runs ni resultados
+        self.upload_results = upload_results
 
         self.session = requests.Session()
         if self.api_key:
@@ -166,7 +169,7 @@ class TestmoAdapter(TestManagerAdapter):
 
     def create_execution(self, summary: str, test_case_ids: List[str]) -> str:
         """Crea un Test Run en el proyecto de Testmo."""
-        if self.mock_mode or not self.api_key:
+        if self.mock_mode or not self.api_key or not self.upload_results:
             run_id = f"TESTMO-RUN-{datetime.now().strftime('%Y%m%d%H%M%S')}"
             self._runs_buffer[run_id] = {tc_id: {"steps": [], "evidences": []} for tc_id in test_case_ids}
             return run_id
@@ -253,7 +256,7 @@ class TestmoAdapter(TestManagerAdapter):
             for s in step_results
         ]
 
-        if not self.mock_mode and self.api_key:
+        if not self.mock_mode and self.api_key and self.upload_results:
             # Obtener el test_id correspondiente al caso en el run
             test_id = self._case_to_test.get(execution_id, {}).get(str(test_case_id))
             if test_id:
