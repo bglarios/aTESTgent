@@ -49,6 +49,22 @@ La sesión HTTP del adaptador fija `Content-Type: application/json`; para el req
 
 ---
 
+## 6. Automatización real del flujo web (Volotea)
+
+`BrowserStepExecutor` automatiza el flujo real de reserva cuando `--base-url` apunta a Volotea (selectores verificados contra el DOM real, dic-2026):
+
+| Paso | Acción real | Selectores clave |
+|------|-------------|------------------|
+| 1 | Pestaña VUELOS | `a:visible:has-text('VUELOS')` / `form[volotea-search-bar-form]` |
+| 2 | Pasajeros/origen/destino | `#pax` + `button[data-testid=addAdult]`; `#input-text_sf-origin`/`#input-text_sf-destination` → tarjetas `button.c-search-flow-destination` |
+| 3 | Fechas + búsqueda | `#departure`/`#return`; `button.c-calendar-day` (activos sin `is-disabled`); nav `.c-search-flow-card__nav-btn.is-next`; `button:has-text('Buscar vuelos')` → `book.volotea.com/booking/flights` |
+| 4 | Vuelo ida+vuelta más barato + Continuar | `button.v7-c-flight-cta` (precio parseado, agrupados ida/vuelta por posición respecto al encabezado "VUELTA"); `a/button:visible:has-text('Continuar')` → ventana de tarifas |
+| 5 | Tarifa más barata + Continuar | botones `:text('Continuar por')` con precio mínimo → `book.volotea.com/booking/passengers` |
+
+Cada paso captura un pantallazo real de la página en su estado (`page.screenshot`), guardado por `EvidenceManager` y opcionalmente adjuntado a Testmo (`--upload`).
+
+---
+
 ## 5. Criterios de Aceptación
 1. Las imágenes en `executions/{run_id}/{case_id}/step_{step_number}/` son pantallazos reales abriles en cualquier visor.
 2. El contenido del pantallazo muestra la página de Air Europa en el estado exacto del paso.
