@@ -1,9 +1,15 @@
+import io
 import re
 from datetime import date
 from typing import List, Optional, Tuple
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 from atestgent.core.executor import BaseStepExecutor, StepExecutionData, expected_check_lines
 from atestgent.models import ExecutionStatus, StepVerification, TestStep
+
+try:
+    from PIL import Image, ImageDraw
+except Exception:  # pragma: no cover
+    Image = ImageDraw = None
 
 
 # ------------------------------------------------------------------
@@ -113,9 +119,14 @@ class BrowserStepExecutor(BaseStepExecutor):
         self._is_volotea = "volotea" in base_url
         # Estado interno para verificaciones del flujo de reserva
         self._picked_flights: dict = {}
+        # Element handles de las tarjetas de vuelo elegidas (para highlight en evidencia)
+        self._picked_els: dict = {}
         # Datos introducidos en pasos previos (pax/origen/destino/fechas) para
         # verificaciones cruzadas en pasos posteriores (ej. desglose de precio)
         self._search_ctx: dict = {}
+        # Capturas intermedias del paso (pagina previa a una navegacion):
+        # [(png_bytes, {check_index: [cajas_doc]})]
+        self._mid_shots: List[Tuple[bytes, dict]] = []
 
     def _ensure_browser(self):
         if not self.page:
@@ -273,6 +284,7 @@ class BrowserStepExecutor(BaseStepExecutor):
         if not self.page.locator("button.v7-c-flight-cta").count():
             raise RuntimeError("No se encontraron tarjetas de vuelo (v7-c-flight-cta)")
         self._picked_flights = {}
+        self._picked_els = {}
         self._pick_leg("ida")
         self.page.wait_for_timeout(1200)
         self._pick_leg("vuelta")
@@ -350,6 +362,8 @@ class BrowserStepExecutor(BaseStepExecutor):
                 "xpath=ancestor::*[contains(@class,'flight-card')][last()]"
             )
             card_text = " ".join((card.inner_text() or "").split())[:120] if card else ""
+            if card:
+                self._picked_els[leg] = card
             chosen[1].click()
             self.page.wait_for_timeout(800)
 
@@ -389,6 +403,99 @@ class BrowserStepExecutor(BaseStepExecutor):
     def _parse_price(text: str) -> float:
         m = re.search(r"(\d+(?:[.,]\d+)?)", text.replace("\u20ac", "").replace("\xa0", " "))
         return float(m.group(1).replace(",", ".")) if m else float("inf")
+
+    def _els(self, *locators) -> list:
+        """Element handles para highlight en evidencia (visibles; nunca lanza)."""
+        out = []
+        for loc in locators:
+            try:
+                if loc.count():
+                    h = loc.first.element_handle()
+                    if h and h.bounding_box():
+                        out.append(h)
+            except Exception:
+                continue
+        return out
+
+    def _doc_box(self, el) -> Optional[dict]:
+        """Caja del elemento en coordenadas de documento (para full_page screenshot)."""
+        try:
+            r = el.evaluate(
+                "e => {const r = e.getBoundingClientRect(); return {x: r.x + window.scrollX, y: r.y + window.scrollY, w: r.width, h: r.height};}"
+            )
+            return r if r and r["w"] > 0 and r["h"] > 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _annotate(png: bytes, items: List[Tuple[str, List[dict]]]) -> bytes:
+        """Dibuja recuadros rojos con etiqueta 'VN' sobre las cajas indicadas."""
+        if not items or Image is None:
+            return png
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        draw = ImageDraw.Draw(img)
+        red = (226, 35, 26)
+        for label, boxes in items:
+            for b in boxes:
+                x0, y0 = b["x"] - 4, b["y"] - 4
+                x1, y1 = b["x"] + b["w"] + 4, b["y"] + b["h"] + 4
+                draw.rectangle([x0, y0, x1, y1], outline=red, width=4)
+                ly = max(0, y0 - 24)
+                draw.rectangle([x0, ly, x0 + 36, ly + 22], fill=red)
+                draw.text((x0 + 8, ly + 5), label, fill=(255, 255, 255))
+        out = io.BytesIO()
+        img.save(out, "PNG")
+        return out.getvalue()
+
+    def _capture_step_shot(self, checks: List[Tuple[bool, str, tuple, list]], line_to_check: dict) -> bytes:
+        """Pantallazo del paso con los elementos de cada verificacion recuadrados.
+
+        Las capturas intermedias (_mid_shots, tomadas antes de una navegacion)
+        se anotan con sus propias cajas ya resueltas y se empalman verticalmente
+        con la captura final — una unica imagen por paso.
+        """
+        page = self.page
+        final_png = page.screenshot(full_page=True, type="png")
+
+        # Checks reclamados por capturas intermedias (su pagina ya no es la actual)
+        claimed = set()
+        for _, claim in self._mid_shots:
+            claimed.update(claim.keys())
+
+        final_items: List[Tuple[str, List[dict]]] = []
+        for vi, ci in line_to_check.items():
+            if ci in claimed or ci >= len(checks):
+                continue
+            boxes = [b for b in (self._doc_box(el) for el in checks[ci][3]) if b]
+            if boxes:
+                final_items.append((f"V{vi + 1}", boxes))
+
+        images = [
+            self._annotate(
+                png,
+                [
+                    (f"V{vi + 1}", bs)
+                    for ci, bs in claim.items()
+                    for vi, cj in line_to_check.items()
+                    if cj == ci and bs
+                ],
+            )
+            for png, claim in self._mid_shots
+        ]
+        images.append(self._annotate(final_png, final_items))
+        if len(images) == 1:
+            return images[0]
+
+        imgs = [Image.open(io.BytesIO(p)) for p in images]
+        w = max(i.width for i in imgs)
+        combo = Image.new("RGB", (w, sum(i.height for i in imgs)), (255, 255, 255))
+        y = 0
+        for i in imgs:
+            combo.paste(i, (0, y))
+            y += i.height
+        out = io.BytesIO()
+        combo.save(out, "PNG")
+        return out.getvalue()
 
     def _read_input_value(self, selector: str, tries: int = 6, delay_ms: int = 500) -> str:
         """Lee el valor de un input con reintentos (Angular lo rellena de forma asincrona)."""
@@ -440,9 +547,11 @@ class BrowserStepExecutor(BaseStepExecutor):
         status = ExecutionStatus.PASSED
         actual_result = ""
         log = f"[INFO] Paso {step.step_number}: {step.action}\n"
-        # checks: (ok, detalle, keywords) — las keywords guian el emparejamiento
-        # de cada linea del resultado esperado con su comprobacion mas afin
-        checks: List[Tuple[bool, str, tuple]] = []
+        # checks: (ok, detalle, keywords, elementos_a_resaltar)
+        # - keywords: emparejan cada linea del expected con su check mas afin
+        # - elementos: se recuadran en rojo en el pantallazo de evidencia
+        checks: List[Tuple[bool, str, tuple, list]] = []
+        self._mid_shots = []
 
         try:
             if self._is_volotea:
@@ -525,7 +634,7 @@ class BrowserStepExecutor(BaseStepExecutor):
                 log += f"[BLOCKED] Sitio no disponible, titulo detectado: {title}\n"
 
             # Construir verificaciones: una por linea del resultado esperado.
-            verifications, verify_log = self._build_verifications(step, checks)
+            verifications, verify_log, line_to_check = self._build_verifications(step, checks)
             log += "".join(verify_log)
 
             if any(v.status == ExecutionStatus.FAILED for v in verifications):
@@ -533,7 +642,7 @@ class BrowserStepExecutor(BaseStepExecutor):
 
             log += f"[RESULT] {actual_result}\n"
 
-            screenshot_bytes = page.screenshot(full_page=True, type="png")
+            screenshot_bytes = self._capture_step_shot(checks, line_to_check)
 
             return StepExecutionData(
                 status=status,
@@ -548,9 +657,9 @@ class BrowserStepExecutor(BaseStepExecutor):
             status = ExecutionStatus.FAILED
             actual_result = f"Fallo en navegador web: {exc}"
             log += f"[ERROR] Excepcion capturada: {exc}\n"
-            verifications, verify_log = self._build_verifications(step, checks, failure_detail=str(exc)[:300])
+            verifications, verify_log, line_to_check = self._build_verifications(step, checks, failure_detail=str(exc)[:300])
             log += "".join(verify_log)
-            screenshot_bytes = page.screenshot(full_page=True, type="png")
+            screenshot_bytes = self._capture_step_shot(checks, line_to_check)
             return StepExecutionData(
                 status=status,
                 actual_result=actual_result,
@@ -563,9 +672,9 @@ class BrowserStepExecutor(BaseStepExecutor):
     @staticmethod
     def _build_verifications(
         step: TestStep,
-        checks: List[Tuple[bool, str, tuple]],
+        checks: List[Tuple[bool, str, tuple, list]],
         failure_detail: Optional[str] = None,
-    ) -> Tuple[List[StepVerification], List[str]]:
+    ) -> Tuple[List[StepVerification], List[str], dict]:
         """Empareja por orden cada linea del resultado esperado con su comprobacion.
 
         La evaluacion se detiene en la primera comprobacion fallida (fail-fast):
@@ -573,6 +682,7 @@ class BrowserStepExecutor(BaseStepExecutor):
         """
         verifications: List[StepVerification] = []
         log_lines: List[str] = []
+        line_to_check: dict = {}
         stop = failure_detail is not None
         used: set = set()
         for i, line in enumerate(expected_check_lines(step)):
@@ -589,7 +699,7 @@ class BrowserStepExecutor(BaseStepExecutor):
             # coincide se consume el siguiente check libre por orden (fallback)
             line_l = line.lower()
             best_idx, best_score = -1, 0
-            for j, (_, _, kws) in enumerate(checks):
+            for j, (_, _, kws, _) in enumerate(checks):
                 if j in used:
                     continue
                 score = sum(1 for k in kws if k in line_l)
@@ -607,7 +717,8 @@ class BrowserStepExecutor(BaseStepExecutor):
                 )
                 continue
             used.add(best_idx)
-            ok, detail, _ = checks[best_idx]
+            ok, detail, _, _ = checks[best_idx]
+            line_to_check[i] = best_idx
             st = ExecutionStatus.PASSED if ok else ExecutionStatus.FAILED
             verifications.append(StepVerification(check=line, status=st, detail=detail))
             log_lines.append(f"[VERIFY:{st.value}] {line} -> {detail}\n")
@@ -624,7 +735,7 @@ class BrowserStepExecutor(BaseStepExecutor):
         elif failure_detail and verifications:
             verifications[0].status = ExecutionStatus.FAILED
             verifications[0].detail = failure_detail
-        return verifications, log_lines
+        return verifications, log_lines, line_to_check
 
     # ------------------------------------------------------------------
     # Flujo especifico Volotea
@@ -633,12 +744,11 @@ class BrowserStepExecutor(BaseStepExecutor):
         """Ejecuta el paso del flujo Volotea.
 
         Devuelve (actual_result, log, checks) donde checks es la lista de
-        (ok, detalle, keywords) emparejada por keywords con las lineas del
-        resultado esperado.
+        (ok, detalle, keywords, elementos_a_resaltar).
         """
         page = self.page
         n = step.step_number
-        checks: List[Tuple[bool, str, tuple]] = []
+        checks: List[Tuple[bool, str, tuple, list]] = []
 
         if n == 1:
             # Pestana Vuelos: NO se clica el enlace de navegacion (abriria el
@@ -665,7 +775,7 @@ class BrowserStepExecutor(BaseStepExecutor):
             log += f"[ACTION] Pestana vuelos verificada (active={tab_ok}, form={form_ok})\n"
 
             # Verificacion 1: pestana VUELOS marcada como activa (clase v7-is-active)
-            checks.append((tab_ok, f"Pestana con estado activo (v7-is-active) sobre VUELOS: {tab_ok}", ("pestana", "vuelos", "raya", "seleccionada")))
+            checks.append((tab_ok, f"Pestana con estado activo (v7-is-active) sobre VUELOS: {tab_ok}", ("pestana", "vuelos", "raya", "seleccionada"), self._els(active_tab)))
 
         elif n == 2:
             # Pasajeros + origen + destino segun los datos del paso
@@ -719,9 +829,14 @@ class BrowserStepExecutor(BaseStepExecutor):
                 f"origen '{origin_val}' ({'ok' if origin_ok else 'NO coincide con ' + str(origin_hint)}), "
                 f"destino '{dest_val}' ({'ok' if dest_ok else 'NO coincide con ' + str(dest_hint)})",
                 ("pasajero", "origen", "destino", "introducid"),
+                self._els(
+                    page.locator('div[data-testid="passengerInput"]'),
+                    page.locator("#input-text_sf-origin"),
+                    page.locator("#input-text_sf-destination"),
+                ),
             ))
             # Verificacion 2: aparecen los campos ida y vuelta
-            checks.append((dep_ok and ret_ok, f"ida visible={dep_ok}, vuelta visible={ret_ok}", ("campo", "aparecen", "ida", "vuelta")))
+            checks.append((dep_ok and ret_ok, f"ida visible={dep_ok}, vuelta visible={ret_ok}", ("campo", "aparecen", "ida", "vuelta"), self._els(page.locator("#departure"), page.locator("#return"))))
 
         elif n == 3:
             # Fechas y buscar vuelos segun los datos del paso
@@ -750,14 +865,23 @@ class BrowserStepExecutor(BaseStepExecutor):
                 f"ida introducida='{dep_val}' (esperada {dep_date}), "
                 f"vuelta introducida='{ret_val}' (esperada {ret_date})",
                 ("fecha", "introducid"),
+                self._els(page.locator("#departure"), page.locator("#return")),
             ))
             # Verificacion 2: ventana de seleccion de vuelos mostrada
             flights_visible = page.locator("button.v7-c-flight-cta").count() > 0 or "booking/flights" in page.url
-            checks.append((flights_visible, f"tarjetas de vuelo visibles={page.locator('button.v7-c-flight-cta').count()}, url={page.url}", ("ventana", "vuelos", "seleccion")))
+            checks.append((flights_visible, f"tarjetas de vuelo visibles={page.locator('button.v7-c-flight-cta').count()}, url={page.url}", ("ventana", "vuelos", "seleccion"), self._els(page.locator(".v7-c-flight-card"))))
 
         elif n == 4:
             # Vuelo ida y vuelta mas barato (2o en empate) + continuar -> ventana de tarifas
             self._click_cheapest_flights()
+
+            # Captura intermedia: tras Continuar la lista de vuelos desaparece del
+            # DOM; se resuelven YA las cajas de las tarjetas elegidas y el pantallazo
+            # se anota/empalma con la captura final (una unica imagen por paso).
+            sel_els = [e for e in (self._picked_els.get("ida"), self._picked_els.get("vuelta")) if e]
+            sel_boxes = [b for b in (self._doc_box(e) for e in sel_els) if b]
+            self._mid_shots.append((page.screenshot(full_page=True, type="png"), {0: sel_boxes}))
+
             cont = page.locator("a:visible:has-text('Continuar'), button:visible:has-text('Continuar')").first
             cont.click()
             page.wait_for_timeout(10000)
@@ -780,10 +904,11 @@ class BrowserStepExecutor(BaseStepExecutor):
                 f"ida={self._picked_flights.get('ida')}, vuelta={self._picked_flights.get('vuelta')} "
                 f"(precio EUR / nº empatados / posicion elegida / marcado por el sitio)",
                 ("vuelo", "criterio", "seleccionad"),
+                sel_els,
             ))
             # Verificacion 2: ventana de seleccion de tarifas
             fares_ok = fares > 0 or "tarifa" in body.lower()
-            checks.append((fares_ok, f"opciones de tarifa visibles={fares}, 'tarifa' en pagina={'tarifa' in body.lower()}", ("tarifa", "ventana")))
+            checks.append((fares_ok, f"opciones de tarifa visibles={fares}, 'tarifa' en pagina={'tarifa' in body.lower()}", ("tarifa", "ventana"), self._els(page.locator(":text('Continuar por')"))))
 
         elif n == 5:
             # Tarifa mas barata + continuar -> ventana pasajeros
@@ -813,7 +938,7 @@ class BrowserStepExecutor(BaseStepExecutor):
 
             # Verificacion 1: ventana de informacion de pasajeros
             pax_ok = "booking/passengers" in page.url
-            checks.append((pax_ok, f"url={page.url}", ("pasajero", "informaci", "ventana")))
+            checks.append((pax_ok, f"url={page.url}", ("pasajero", "informaci", "ventana"), self._els(page.locator("text=/INFORMACI[OÓ]N DE LOS PASAJEROS/i"))))
 
         elif n == 6:
             # Boton TOTAL -> popin 'CARRITO DE LA COMPRA' con el desglose de precio
@@ -852,6 +977,7 @@ class BrowserStepExecutor(BaseStepExecutor):
                 f"ida={leg_out}€ + vuelta={leg_ret}€ = {legs_sum}€ "
                 f"(SUBTOTAL={subtotal}€), ahorros={savings}€ gastos={fees}€ -> TOTAL={total}€",
                 ("precio", "suma"),
+                self._els(page.locator(".v7-summary:visible"), page.locator("button.v7-totalizer:visible")),
             ))
 
             # Verificaciones de caracteristicas frente a lo introducido en pasos 2-3
@@ -870,21 +996,23 @@ class BrowserStepExecutor(BaseStepExecutor):
             ret_in = _date_in(ctx.get("ret"))
             pax_n = ctx.get("pax")
             pax_ok = bool(pax_n) and f"{pax_n} pasajero" in t
+            summary_els = self._els(page.locator(".v7-summary:visible"))
+            journey_els = self._els(page.locator("text=/De [A-ZÁ-Úa-zá-ú]+ a [A-ZÁ-Úa-zá-ú]+/"))
             checks.append((all([origin_ok, dest_ok, dep_in, ret_in, pax_ok]),
                            f"origen={origin_ok} destino={dest_ok} ida={dep_in} vuelta={ret_in} pax={pax_ok}",
-                           ("caracter",)))
-            checks.append((origin_ok, f"origen '{ctx.get('origin')}' presente={origin_ok}", ("origen",)))
-            checks.append((dest_ok, f"destino '{ctx.get('dest')}' presente={dest_ok}", ("destino",)))
-            checks.append((dep_in, f"fecha ida {ctx.get('dep')} presente={dep_in}", ("ida",)))
-            checks.append((ret_in, f"fecha vuelta {ctx.get('ret')} presente={ret_in}", ("vuelta",)))
-            checks.append((pax_ok, f"{pax_n} pasajeros presente={pax_ok}", ("pasajero",)))
+                           ("caracter",), summary_els + journey_els))
+            checks.append((origin_ok, f"origen '{ctx.get('origin')}' presente={origin_ok}", ("origen",), journey_els))
+            checks.append((dest_ok, f"destino '{ctx.get('dest')}' presente={dest_ok}", ("destino",), journey_els))
+            checks.append((dep_in, f"fecha ida {ctx.get('dep')} presente={dep_in}", ("ida",), summary_els))
+            checks.append((ret_in, f"fecha vuelta {ctx.get('ret')} presente={ret_in}", ("vuelta",), summary_els))
+            checks.append((pax_ok, f"{pax_n} pasajeros presente={pax_ok}", ("pasajero",), summary_els))
 
         else:
             # Paso sin logica especifica: no se ejecuta nada y el paso se marca
             # FAILED explicitamente (fail-fast) en lugar de ejecutar algo incorrecto
             actual_result = f"Paso {n} sin logica especifica implementada en el flujo Volotea."
             log += f"[WARN] {actual_result}\n"
-            checks.append((False, f"paso {n} sin accion/asercion implementada", ("paso",)))
+            checks.append((False, f"paso {n} sin accion/asercion implementada", ("paso",), []))
 
         return actual_result, log, checks
 
@@ -896,7 +1024,9 @@ class BrowserStepExecutor(BaseStepExecutor):
         solo reinicia el estado interno y _ensure_browser hara el primer launch.
         """
         self._picked_flights = {}
+        self._picked_els = {}
         self._search_ctx = {}
+        self._mid_shots = []
         self._step_count = 0
         if self.context:
             try:
