@@ -43,6 +43,42 @@ def print_banner():
     print("=" * 60 + "\n")
 
 
+def _cut(text: str, width: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= width else text[: width - 3] + "..."
+
+
+def print_verifications_table(summary) -> None:
+    """Imprime la tabla de verificaciones realizadas (una por linea de resultado esperado)."""
+    rows = []
+    for step in summary.step_results:
+        for v in step.verifications:
+            rows.append((f"{step.step_number:02d}", v.check, v.status.value, v.detail))
+
+    if not rows:
+        return
+
+    w_check, w_status, w_detail = 52, 7, 60
+    header = ("Paso", "Verificacion", "Estado", "Detalle")
+    sep = "+" + "-" * 6 + "+" + "-" * (w_check + 2) + "+" + "-" * (w_status + 2) + "+" + "-" * (w_detail + 2) + "+"
+
+    print("TABLA DE VERIFICACIONES (extraidas del resultado esperado de cada paso)")
+    print(sep)
+    print(f"| {header[0]:<4} | {header[1]:<{w_check}} | {header[2]:<{w_status}} | {header[3]:<{w_detail}} |")
+    print(sep)
+    for paso, check, estado, detalle in rows:
+        mark = {"PASSED": "v", "FAILED": "X", "SKIPPED": "-", "BLOCKED": "!", "PENDING": "?"}.get(estado, "?")
+        print(
+            f"| {paso:<4} | {_cut(check, w_check):<{w_check}} | "
+            f"{mark} {estado:<{w_status - 2}} | {_cut(detalle, w_detail):<{w_detail}} |"
+        )
+        if estado == "FAILED":
+            print(sep)
+            print(">> Ejecucion detenida en la primera verificacion fallida.")
+            break
+    print(sep + "\n")
+
+
 def print_summary(summary):
     print("\n" + "-" * 60)
     print(f"RESUMEN DE EJECUCIÓN (ID: {summary.execution_id})")
@@ -50,6 +86,8 @@ def print_summary(summary):
     print(f"Estado Global:   {summary.overall_status.value}")
     print(f"Total de Pasos:  {len(summary.step_results)}")
     print("-" * 60)
+
+    print_verifications_table(summary)
 
     for step in summary.step_results:
         status_color = "[PASS]" if step.status == ExecutionStatus.PASSED else "[FAIL]"

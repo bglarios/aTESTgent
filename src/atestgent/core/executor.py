@@ -2,7 +2,7 @@ import io
 from abc import ABC, abstractmethod
 from typing import Optional
 from pydantic import BaseModel, Field
-from atestgent.models import EvidenceType, ExecutionStatus, TestStep
+from atestgent.models import EvidenceType, ExecutionStatus, StepVerification, TestStep
 
 try:
     from PIL import Image, ImageDraw
@@ -50,6 +50,15 @@ class StepExecutionData(BaseModel):
     log_content: Optional[str] = None
     screenshot_bytes: Optional[bytes] = None
     comment: Optional[str] = None
+    verifications: list[StepVerification] = Field(
+        default_factory=list,
+        description="Verificaciones evaluadas, una por linea del resultado esperado",
+    )
+
+
+def expected_check_lines(step: TestStep) -> list[str]:
+    """Devuelve las lineas no vacias del resultado esperado: cada una es una verificacion."""
+    return [ln.strip() for ln in (step.expected_result or "").splitlines() if ln.strip()]
 
 
 class BaseStepExecutor(ABC):
@@ -86,4 +95,8 @@ class DefaultStepExecutor(BaseStepExecutor):
             log_content=f"[INFO] Ejecutando: {step.action}\n[INFO] Datos: {step.test_data or 'N/A'}\n[SUCCESS] Resultado confirmado: {step.expected_result}",
             screenshot_bytes=png_bytes,
             comment="Paso superado exitosamente",
+            verifications=[
+                StepVerification(check=line, status=ExecutionStatus.PASSED, detail="Verificado (simulado)")
+                for line in expected_check_lines(step)
+            ],
         )

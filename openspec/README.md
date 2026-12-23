@@ -6,4 +6,8 @@ Este directorio contiene la documentación viva del proyecto basada en la metodo
 
 - `01_especificacion_agente_pruebas.md`: Especificación funcional, técnica y arquitectura del Agente para el Objetivo 1 (Manual de Pruebas y Registro en Gestor de Pruebas).
 - `02_plan_implementacion.md`: Planificación por fases, hitos, tareas y puntos de control/confirmación.
+- `03` a `10`: Especificaciones técnicas por fase (modelos/entorno, parser, evidencias, adaptador, integración Testmo, motor runner, CLI/E2E, evidencias reales y adjuntos).
+- `11_verificaciones_exhaustivas_y_fix_pasajeros.md`: Evolución — corrección del selector de pasajeros en Volotea, verificaciones por línea de resultado esperado, tabla de verificaciones en CLI y fail-fast.
+- `12_seleccion_vuelos_endurecida.md`: Evolución — selección de vuelos endurecida: element handles, desempate por orden visual, marcador `v7-is-selected` como aserción post-click, evidencia auditable (horario del vuelo) y preselección automática de Volotea documentada.
+- `13_aislamiento_contexto_por_caso.md`: Evolución — aislamiento total del navegador por caso de prueba: nuevo `BrowserContext` por TC (sesión/cookies/estado limpios), contrato `reset()` invocado por el runner antes de cada caso.
 - `evoluciones/`: Subcarpeta reservada para especificaciones de evoluciones futuras (incluyendo el **Segundo Objetivo** que se definirá más adelante).

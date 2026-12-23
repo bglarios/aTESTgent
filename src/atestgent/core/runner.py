@@ -58,6 +58,12 @@ class TestAgentRunner:
         # Las evidencias se agrupan por el titulo corto del caso (ej. TC01)
         evidence_folder = self._case_folder_name(test_case)
 
+        # Aislamiento por caso: si el executor soporta reset(), se invoca antes
+        # de empezar (en el executor de navegador crea un contexto nuevo limpio)
+        reset = getattr(self.executor, "reset", None)
+        if callable(reset):
+            reset()
+
         for step in test_case.steps:
             # 1. Ejecutar el paso mediante el executor
             exec_data = self.executor.execute(step)
@@ -95,6 +101,7 @@ class TestAgentRunner:
                 status=exec_data.status,
                 actual_result=exec_data.actual_result,
                 evidences=evidences,
+                verifications=exec_data.verifications,
                 comment=exec_data.comment,
             )
             step_results.append(step_result)
@@ -108,6 +115,8 @@ class TestAgentRunner:
 
             if exec_data.status == ExecutionStatus.FAILED:
                 has_failure = True
+                # Fail-fast: la ejecucion se detiene en la primera verificacion fallida
+                break
             elif exec_data.status == ExecutionStatus.BLOCKED:
                 has_blocked = True
 

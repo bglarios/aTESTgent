@@ -53,11 +53,23 @@ class TestManual(BaseModel):
     test_cases: List[TestCase] = Field(default_factory=list, description="Casos de prueba contenidos")
 
 
+class StepVerification(BaseModel):
+    """Verificacion individual extraida de una linea del resultado esperado de un paso."""
+
+    check: str = Field(..., description="Linea del resultado esperado evaluada")
+    status: ExecutionStatus = ExecutionStatus.PENDING
+    detail: str = Field("", description="Valor observado o motivo del resultado")
+
+
 class StepExecutionResult(BaseModel):
     step_number: int = Field(..., ge=1)
     status: ExecutionStatus
     actual_result: str = Field(..., description="Resultado real obtenido en la ejecucion")
     evidences: List[Evidence] = Field(default_factory=list, description="Evidencias asociadas al paso")
+    verifications: List[StepVerification] = Field(
+        default_factory=list,
+        description="Verificaciones individuales evaluadas del resultado esperado",
+    )
     executed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     comment: Optional[str] = Field(None, description="Observaciones o notas adicionales")
 

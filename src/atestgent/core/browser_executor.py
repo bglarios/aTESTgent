@@ -1,8 +1,102 @@
 import re
-from typing import Optional
+from datetime import date
+from typing import List, Optional, Tuple
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
-from atestgent.core.executor import BaseStepExecutor, StepExecutionData
-from atestgent.models import ExecutionStatus, TestStep
+from atestgent.core.executor import BaseStepExecutor, StepExecutionData, expected_check_lines
+from atestgent.models import ExecutionStatus, StepVerification, TestStep
+
+
+# ------------------------------------------------------------------
+# Extraccion de datos del paso (dirigido por el caso de prueba)
+# ------------------------------------------------------------------
+_NUM_ES = {
+    "un": 1, "uno": 1, "una": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5,
+    "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10,
+}
+
+_MESES_ES = {
+    1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
+    7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
+}
+_MESES_ABREV = {i: n[:3].lower() for i, n in _MESES_ES.items()}
+
+
+def _parse_pax_count(action: str) -> Optional[int]:
+    """Extrae el numero de pasajeros del texto del paso ('dos pasajeros', '3 pasajeros')."""
+    m = re.search(
+        r"(\d+|un[oa]?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+pasajero",
+        action.lower(),
+    )
+    if not m:
+        return None
+    tok = m.group(1)
+    return int(tok) if tok.isdigit() else _NUM_ES.get(tok, 1)
+
+
+def _parse_city(action: str, kind: str) -> Optional[str]:
+    """Extrae la ciudad indicada entre parentesis: 'origen (Barcelona)' -> 'Barcelona'."""
+    m = re.search(kind + r"\s*\(\s*([^()]+?)\s*\)", action, flags=re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def _to_date(d: str, m: str, y: str) -> Optional[date]:
+    try:
+        return date(int(y), int(m), int(d))
+    except ValueError:
+        return None
+
+
+_DIAS_SEMANA_ES = {
+    "lunes": 0, "martes": 1, "miercoles": 2, "jueves": 3,
+    "viernes": 4, "sabado": 5, "domingo": 6,
+}
+
+
+def _next_weekday(weekday: int, today: Optional[date] = None) -> date:
+    """Devuelve la fecha del proximo `weekday` (0=lunes) estrictamente posterior a hoy."""
+    from datetime import timedelta
+
+    today = today or date.today()
+    delta = (weekday - today.weekday()) % 7 or 7
+    return today + timedelta(days=delta)
+
+
+def _parse_relative_date(action: str, kind: str) -> Optional[date]:
+    """Resuelve expresiones como 'ida (el proximo lunes)' a una fecha concreta."""
+    m = re.search(
+        kind + r"\s*\(?\s*(?:el\s+)?pr[oó]ximo\s+(lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)",
+        action.lower(),
+    )
+    if m:
+        weekday_name = m.group(1).replace("\u00e1", "a").replace("\u00e9", "e")
+        return _next_weekday(_DIAS_SEMANA_ES[weekday_name])
+    return None
+
+
+def _parse_step_dates(action: str) -> Tuple[Optional[date], Optional[date]]:
+    """Extrae fechas 'ida (dd/mm/aaaa)' y 'vuelta (dd/mm/aaaa)' del texto del paso.
+
+    Tambien resuelve expresiones relativas del tipo '(el proximo lunes)'.
+    """
+    dep = ret = None
+    m = re.search(r"ida\s*\(?\s*(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", action, flags=re.IGNORECASE)
+    if m:
+        dep = _to_date(*m.groups())
+    m = re.search(r"vuelta\s*\(?\s*(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", action, flags=re.IGNORECASE)
+    if m:
+        ret = _to_date(*m.groups())
+    if dep is None or ret is None:
+        found = re.findall(r"(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", action)
+        if dep is None and len(found) >= 1:
+            dep = _to_date(*found[0])
+        if ret is None and len(found) >= 2:
+            ret = _to_date(*found[1])
+    # Expresiones relativas: 'el proximo lunes/martes/...'
+    if dep is None:
+        dep = _parse_relative_date(action, "ida")
+    if ret is None:
+        ret = _parse_relative_date(action, "vuelta")
+    return dep, ret
 
 
 class BrowserStepExecutor(BaseStepExecutor):
@@ -17,6 +111,8 @@ class BrowserStepExecutor(BaseStepExecutor):
         self.page: Optional[Page] = None
         self._step_count = 0
         self._is_volotea = "volotea" in base_url
+        # Estado interno para verificaciones del flujo de reserva
+        self._picked_flights: dict = {}
 
     def _ensure_browser(self):
         if not self.page:
@@ -73,24 +169,68 @@ class BrowserStepExecutor(BaseStepExecutor):
         except Exception:
             # El panel de destino puede abrirse automaticamente tras elegir origen
             pass
-        cards = page.locator("button.c-search-flow-destination:visible")
         if city_hint:
             hinted = page.locator(f"button.c-search-flow-destination:visible:has-text('{city_hint}')")
-            if hinted.count():
+            try:
+                hinted.first.wait_for(state="visible", timeout=6000)
                 hinted.first.click()
                 return
+            except Exception:
+                pass
+        cards = page.locator("button.c-search-flow-destination:visible")
         if cards.count():
             cards.first.click()
 
-    def _select_dates(self):
-        """Selecciona fechas de ida y vuelta a ~3 meses vista en el calendario."""
+    def _set_passengers(self, target_pax: int) -> Optional[int]:
+        """Abre el selector de pasajeros y fija el numero de adultos.
+
+        El control visible es div[data-testid='passengerInput'] (el input #pax esta
+        oculto). El numero real de adultos se lee del atributo aria-valuenow del
+        stepper, con el desplegable abierto, antes de cerrarlo con Escape.
+        """
+        page = self.page
+        pax_field = page.locator('div[data-testid="passengerInput"]').first
+        pax_field.scroll_into_view_if_needed(timeout=3000)
+        pax_field.click(timeout=8000)
+        page.wait_for_timeout(1200)
+        stepper = page.locator('div.c-stepper:has(button[data-testid="addAdult"])')
+        add_btn = page.locator("button[data-testid=addAdult]:visible")
+        current = int(stepper.get_attribute("aria-valuenow") or 1)
+        while current < target_pax:
+            add_btn.first.click(timeout=3000)
+            page.wait_for_timeout(600)
+            current = int(stepper.get_attribute("aria-valuenow") or current + 1)
+
+        # Cerrar el popin de pasajeros con su boton X (el widget principal se
+        # sustituye por un modal c-popin mientras esta abierto).
+        close_btn = page.locator("button.c-popin__close, button[aria-label='Close']").first
+        for _ in range(3):
+            if not page.locator("button[data-testid=addAdult]:visible").count():
+                break
+            try:
+                close_btn.click(timeout=3000)
+            except Exception:
+                page.keyboard.press("Escape")
+            page.wait_for_timeout(700)
+        return current
+
+    def _select_dates(self, dep: Optional[date] = None, ret: Optional[date] = None):
+        """Selecciona fechas de ida y vuelta; si se indican fechas exactas navega hasta su mes."""
         page = self.page
         page.click("#departure")
         page.wait_for_timeout(2000)
-        # Avanzar ~3 meses en el calendario
+        if dep and ret:
+            self._pick_calendar_day(dep)
+            page.wait_for_timeout(1200)
+            self._pick_calendar_day(ret)
+            page.wait_for_timeout(1200)
+            return
+        # Sin fechas concretas: ~3 meses vista (comportamiento previo)
         for _ in range(3):
             try:
-                page.locator(".c-search-flow-card__nav-btn.is-next").click(timeout=2000)
+                page.locator(
+                    ".c-search-flow-card__nav-btn.is-next button:not([disabled])"
+                ).first.click(timeout=2000)
                 page.wait_for_timeout(900)
             except Exception:
                 break
@@ -98,55 +238,190 @@ class BrowserStepExecutor(BaseStepExecutor):
         page.locator("button.c-calendar-day:not(.is-disabled):visible").first.click()
         page.wait_for_timeout(1200)
         # Vuelta: unos dias despues
-        ret = page.locator("button.c-calendar-day:not(.is-disabled):visible")
-        ret.nth(3 if ret.count() > 3 else ret.count() - 1).click()
+        ret_days = page.locator("button.c-calendar-day:not(.is-disabled):visible")
+        ret_days.nth(3 if ret_days.count() > 3 else ret_days.count() - 1).click()
         page.wait_for_timeout(1200)
 
-    def _click_cheapest_flights(self):
-        """Selecciona el vuelo mas barato de ida y de vuelta en la pagina de resultados."""
+    def _pick_calendar_day(self, target: date):
+        """Navega el calendario hasta el mes/anio de `target` y clica el dia exacto."""
         page = self.page
-        ctas = page.locator("button.v7-c-flight-cta")
-        n = ctas.count()
-        if not n:
-            raise RuntimeError("No se encontraron tarjetas de vuelo (v7-c-flight-cta)")
+        label = f"{_MESES_ES[target.month]} {target.year}"
+        title = page.locator("p.c-calendar__title", has_text=label)
+        next_btn = page.locator(".c-search-flow-card__nav-btn.is-next button:not([disabled])")
+        for _ in range(14):
+            if title.count():
+                break
+            try:
+                next_btn.first.click(timeout=3000)
+            except Exception:
+                break
+            page.wait_for_timeout(900)
+        if not title.count():
+            raise RuntimeError(f"No se alcanzo el mes {label} en el calendario")
+        # Cada dia lleva data-date="YYYY-MM-DDT00:00:00.000Z": selector exacto
+        day_btn = page.locator(f'button.c-calendar-day[data-date^="{target.isoformat()}"]')
+        day_btn.first.click(timeout=8000)
 
-        # Localizar el punto Y donde empieza la seccion de vuelta (texto VUELTA)
-        vuelta_y = None
-        vuelta = page.locator("text=/^\\s*VUELTA/i").first
+    def _click_cheapest_flights(self):
+        """Selecciona el vuelo mas barato de ida y de vuelta en la pagina de resultados.
+
+        En caso de empate de precio se elige el SEGUNDO que aparezca (criterio del TC).
+        """
+        if not self.page.locator("button.v7-c-flight-cta").count():
+            raise RuntimeError("No se encontraron tarjetas de vuelo (v7-c-flight-cta)")
+        self._picked_flights = {}
+        self._pick_leg("ida")
+        self.page.wait_for_timeout(1200)
+        self._pick_leg("vuelta")
+
+    def _section_ys(self) -> List[Tuple[float, str]]:
+        """Posicion Y de los titulos de seccion visibles (IDA.../VUELTA...)."""
+        sections: List[Tuple[float, str]] = []
+        for el in self.page.locator("h1.v7-section__title").all():
+            try:
+                box = el.bounding_box()
+                if not box:
+                    continue
+                t = (el.inner_text() or "").upper()
+                if "VUELTA" in t:
+                    sections.append((box["y"], "vuelta"))
+                elif "IDA" in t:
+                    sections.append((box["y"], "ida"))
+            except Exception:
+                continue
+        return sorted(sections, key=lambda s: s[0])
+
+    def _leg_ctas(self, leg: str) -> List[Tuple[float, object]]:
+        """CTAs de vuelo (element handles) cuya posicion pertenece a la seccion indicada.
+
+        Se devuelven element handles (nodos DOM concretos) en lugar de locators
+        nth() para que el click posterior no se re-resuelva contra otra tarjeta
+        si la lista se re-renderiza tras seleccionar la ida.
+        """
+        sections = self._section_ys()
+        ctas = self.page.locator("button.v7-c-flight-cta")
+        out: List[Tuple[float, object]] = []
+        for i in range(ctas.count()):
+            try:
+                cta = ctas.nth(i).element_handle()
+                if cta is None:
+                    continue
+                box = cta.bounding_box()
+                if not box:
+                    continue
+                current = "ida"
+                for y, kind in sections:
+                    if box["y"] >= y:
+                        current = kind
+                    else:
+                        break
+                if current == leg:
+                    out.append((self._parse_price(cta.inner_text()), cta))
+            except Exception:
+                continue
+        return out
+
+    def _pick_leg(self, leg: str):
+        """Clica el vuelo mas barato del sentido indicado (el 2o en caso de empate)."""
+        group = self._leg_ctas(leg)
+        if not group:
+            return
+        group.sort(key=lambda x: x[0])
+        min_price = group[0][0]
+        cheapest = [item for item in group if item[0] == min_price]
+
+        # 'Segundo que aparezca' = orden visual en pantalla (posicion Y), no orden DOM
+        def _y(item) -> float:
+            try:
+                box = item[1].bounding_box()
+                return box["y"] if box else float("inf")
+            except Exception:
+                return float("inf")
+
+        cheapest.sort(key=_y)
+        pos = 1 if len(cheapest) > 1 else 0
+        chosen = cheapest[pos]
         try:
-            box = vuelta.bounding_box()
-            if box:
-                vuelta_y = box["y"]
+            # Ancestro mas externo que contiene 'flight-card' = tarjeta completa (horarios incl.)
+            card = chosen[1].query_selector(
+                "xpath=ancestor::*[contains(@class,'flight-card')][last()]"
+            )
+            card_text = " ".join((card.inner_text() or "").split())[:120] if card else ""
+            chosen[1].click()
+            self.page.wait_for_timeout(800)
+
+            # Asercion post-click: la tarjeta elegida debe quedar marcada.
+            # El marcador del sitio es la clase 'v7-is-selected' en el CTA.
+            # OJO: Volotea PRESELECCIONA un vuelo por tramo al cargar la pagina,
+            # por lo que comprobar la marca ANTES del click no prueba nuestro click.
+            marked = False
+            marked_card = ""
+            for _, h in self._leg_ctas(leg):
+                if "v7-is-selected" in (h.get_attribute("class") or ""):
+                    c = h.query_selector(
+                        "xpath=ancestor::*[contains(@class,'flight-card')][last()]"
+                    )
+                    marked_card = " ".join((c.inner_text() or "").split())[:120] if c else ""
+                    break
+            if marked_card and card_text:
+                # La hora de salida (primer token) identifica el vuelo
+                marked = marked_card.split()[0] == card_text.split()[0]
+            else:
+                try:
+                    marked = "v7-is-selected" in (chosen[1].get_attribute("class") or "")
+                except Exception:
+                    marked = False
+
+            self._picked_flights[leg] = {
+                "price": chosen[0],
+                "tied": len(cheapest),
+                "pos": pos + 1,
+                "card": card_text,
+                "marked": marked,
+            }
         except Exception:
             pass
-
-        # Agrupar CTAs por posicion vertical respecto al titulo VUELTA
-        outbound, inbound = [], []
-        for i in range(n):
-            cta = ctas.nth(i)
-            try:
-                box = cta.bounding_box()
-                price = self._parse_price(cta.inner_text())
-                target = inbound if (vuelta_y is not None and box and box["y"] > vuelta_y) else outbound
-                target.append((price, cta))
-            except Exception:
-                outbound.append((float("inf"), cta))
-
-        # Click en el mas barato de cada sentido
-        for group in (outbound, inbound):
-            if not group:
-                continue
-            group.sort(key=lambda x: x[0])
-            try:
-                group[0][1].click()
-                page.wait_for_timeout(800)
-            except Exception:
-                pass
 
     @staticmethod
     def _parse_price(text: str) -> float:
         m = re.search(r"(\d+(?:[.,]\d+)?)", text.replace("\u20ac", "").replace("\xa0", " "))
         return float(m.group(1).replace(",", ".")) if m else float("inf")
+
+    def _read_input_value(self, selector: str, tries: int = 6, delay_ms: int = 500) -> str:
+        """Lee el valor de un input con reintentos (Angular lo rellena de forma asincrona)."""
+        for _ in range(tries):
+            loc = self.page.locator(selector)
+            if loc.count():
+                try:
+                    val = loc.input_value()
+                    if val:
+                        return val
+                except Exception:
+                    pass
+            self.page.wait_for_timeout(delay_ms)
+        return ""
+
+    def _read_field_text(self, *selectors: str) -> str:
+        """Lee el valor mostrado en un campo del buscador.
+
+        El widget se re-renderiza al abrir paneles (pasajeros/calendario), por lo
+        que se prueban varios selectores (input principal, inputs del popin y
+        contenedor del campo) hasta obtener un texto no vacio.
+        """
+        for _ in range(6):
+            for sel in selectors:
+                loc = self.page.locator(sel).first
+                if not loc.count():
+                    continue
+                for getter in ("input_value", "inner_text"):
+                    try:
+                        val = getattr(loc, getter)()
+                        if val and val.strip():
+                            return val.strip()
+                    except Exception:
+                        continue
+            self.page.wait_for_timeout(500)
+        return ""
 
     # ------------------------------------------------------------------
     # Ejecucion de pasos
@@ -162,10 +437,11 @@ class BrowserStepExecutor(BaseStepExecutor):
         status = ExecutionStatus.PASSED
         actual_result = ""
         log = f"[INFO] Paso {step.step_number}: {step.action}\n"
+        checks: List[Tuple[bool, str]] = []
 
         try:
             if self._is_volotea:
-                actual_result, log = self._execute_volotea_step(step, action_lower, actual_result, log)
+                actual_result, log, checks = self._execute_volotea_step(step, action_lower, actual_result, log)
             elif "seleccionar la pesta" in action_lower and "vuelo" in action_lower:
                 clicked = False
                 candidates = page.locator(
@@ -243,6 +519,13 @@ class BrowserStepExecutor(BaseStepExecutor):
                 )
                 log += f"[BLOCKED] Sitio no disponible, titulo detectado: {title}\n"
 
+            # Construir verificaciones: una por linea del resultado esperado.
+            verifications, verify_log = self._build_verifications(step, checks)
+            log += "".join(verify_log)
+
+            if any(v.status == ExecutionStatus.FAILED for v in verifications):
+                status = ExecutionStatus.FAILED
+
             log += f"[RESULT] {actual_result}\n"
 
             screenshot_bytes = page.screenshot(full_page=True, type="png")
@@ -253,12 +536,15 @@ class BrowserStepExecutor(BaseStepExecutor):
                 log_content=log,
                 screenshot_bytes=screenshot_bytes,
                 comment=f"Captura real de {current_url}",
+                verifications=verifications,
             )
 
         except Exception as exc:
             status = ExecutionStatus.FAILED
             actual_result = f"Fallo en navegador web: {exc}"
             log += f"[ERROR] Excepcion capturada: {exc}\n"
+            verifications, verify_log = self._build_verifications(step, checks, failure_detail=str(exc)[:300])
+            log += "".join(verify_log)
             screenshot_bytes = page.screenshot(full_page=True, type="png")
             return StepExecutionData(
                 status=status,
@@ -266,78 +552,213 @@ class BrowserStepExecutor(BaseStepExecutor):
                 log_content=log,
                 screenshot_bytes=screenshot_bytes,
                 comment="Fallo capturado con evidencia web real",
+                verifications=verifications,
             )
+
+    @staticmethod
+    def _build_verifications(
+        step: TestStep,
+        checks: List[Tuple[bool, str]],
+        failure_detail: Optional[str] = None,
+    ) -> Tuple[List[StepVerification], List[str]]:
+        """Empareja por orden cada linea del resultado esperado con su comprobacion.
+
+        La evaluacion se detiene en la primera comprobacion fallida (fail-fast):
+        las lineas restantes quedan SKIPPED. Devuelve (verificaciones, lineas de log).
+        """
+        verifications: List[StepVerification] = []
+        log_lines: List[str] = []
+        stop = failure_detail is not None
+        for i, line in enumerate(expected_check_lines(step)):
+            if stop:
+                verifications.append(
+                    StepVerification(
+                        check=line,
+                        status=ExecutionStatus.SKIPPED,
+                        detail="No evaluada: fallo previo en el paso",
+                    )
+                )
+                continue
+            if i < len(checks):
+                ok, detail = checks[i]
+                st = ExecutionStatus.PASSED if ok else ExecutionStatus.FAILED
+                verifications.append(StepVerification(check=line, status=st, detail=detail))
+                log_lines.append(f"[VERIFY:{st.value}] {line} -> {detail}\n")
+                if not ok:
+                    stop = True
+            else:
+                verifications.append(
+                    StepVerification(
+                        check=line,
+                        status=ExecutionStatus.SKIPPED,
+                        detail="Sin asercion implementada para esta verificacion",
+                    )
+                )
+        if failure_detail and not verifications:
+            verifications.append(
+                StepVerification(
+                    check=step.expected_result.splitlines()[0].strip() if step.expected_result else "Ejecucion del paso",
+                    status=ExecutionStatus.FAILED,
+                    detail=failure_detail,
+                )
+            )
+        elif failure_detail and verifications:
+            verifications[0].status = ExecutionStatus.FAILED
+            verifications[0].detail = failure_detail
+        return verifications, log_lines
 
     # ------------------------------------------------------------------
     # Flujo especifico Volotea
     # ------------------------------------------------------------------
     def _execute_volotea_step(self, step: TestStep, action_lower: str, actual_result: str, log: str):
+        """Ejecuta el paso del flujo Volotea.
+
+        Devuelve (actual_result, log, checks) donde checks es la lista ordenada de
+        (ok, detalle) emparejada con las lineas del resultado esperado.
+        """
         page = self.page
         n = step.step_number
+        checks: List[Tuple[bool, str]] = []
 
         if n == 1:
-            # Pestana Vuelos: suele venir activa; se clica el enlace visible si existe
-            clicked = False
-            for el in page.locator("a:visible:has-text('VUELOS'), a:visible:has-text('Vuelos')").all():
-                try:
-                    if "v7-menu" in (el.get_attribute("class") or "") or el.is_visible():
+            # Pestana Vuelos: NO se clica el enlace de navegacion (abriria el
+            # mega-menu y bloquearia el buscador). Solo se verifica/activa si hace falta.
+            active_tab = page.locator("a.v7-is-active").filter(has_text=re.compile("vuelos", re.I))
+            tab_ok = active_tab.count() > 0
+            if not tab_ok:
+                for el in page.locator("a.v7-menu__link:visible:has-text('VUELOS')").all():
+                    try:
                         el.click(timeout=2000)
-                        clicked = True
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(500)
                         break
-                except Exception:
-                    continue
-            form_ok = page.locator("form[volotea-search-bar-form]").count() > 0
+                    except Exception:
+                        continue
+                active_tab = page.locator("a.v7-is-active").filter(has_text=re.compile("vuelos", re.I))
+                tab_ok = active_tab.count() > 0
+            form_ok = page.locator("form[volotea-search-bar-form]").count() > 0 or page.locator(
+                'div[data-testid="passengerInput"]').count() > 0
             actual_result = (
-                "Pestana VUELOS activada por clic." if clicked
-                else ("Pestana VUELOS ya activa por defecto; formulario de busqueda visible." if form_ok
-                      else "Pestana VUELOS no localizada, se verifica la home.")
+                "Pestana VUELOS ya activa por defecto; buscador de vuelos visible."
+                if tab_ok else "Pestana VUELOS no aparece marcada como activa."
             )
-            log += f"[ACTION] Pestana vuelos verificada (click={clicked}, form={form_ok})\n"
+            log += f"[ACTION] Pestana vuelos verificada (active={tab_ok}, form={form_ok})\n"
+
+            # Verificacion 1: pestana VUELOS marcada como activa (clase v7-is-active)
+            checks.append((tab_ok, f"Pestana con estado activo (v7-is-active) sobre VUELOS: {tab_ok}"))
 
         elif n == 2:
-            # Dos pasajeros + origen + destino (aparecen campos ida/vuelta)
-            try:
-                page.click("#pax", timeout=3000)
-                page.wait_for_timeout(1000)
-                page.locator("button[data-testid=addAdult]").click()
-                page.wait_for_timeout(800)
-                page.keyboard.press("Escape")
-                log += "[ACTION] Pasajeros: 2 adultos\n"
-            except Exception as e:
-                log += f"[WARN] No se pudo fijar 2 pasajeros: {e}\n"
+            # Pasajeros + origen + destino segun los datos del paso
+            target_pax = _parse_pax_count(step.action) or 1
+            origin_hint = _parse_city(step.action, "origen")
+            dest_hint = _parse_city(step.action, "destino")
 
-            self._pick_airport("#input-text_sf-origin", "Madrid")
+            pax_set: Optional[int] = None
+            try:
+                pax_set = self._set_passengers(target_pax)
+                log += f"[ACTION] Pasajeros fijados: {pax_set} (objetivo {target_pax})\n"
+            except Exception as e:
+                log += f"[WARN] No se pudieron fijar {target_pax} pasajeros: {str(e)[:200]}\n"
+                try:
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(600)
+                except Exception:
+                    pass
+
+            self._pick_airport("#input-text_sf-origin", origin_hint)
             page.wait_for_timeout(1200)
-            self._pick_airport("#input-text_sf-destination", "Barcelona")
+            self._pick_airport("#input-text_sf-destination", dest_hint)
             page.wait_for_timeout(1500)
+
+            origin_val = self._read_field_text(
+                "#input-text_sf-origin",
+                '[data-testid="originEditableField"]',
+                ".v7-sf__group-item--origin",
+            )
+            dest_val = self._read_field_text(
+                "#input-text_sf-destination",
+                '[data-testid="destinationInput"]',
+                ".v7-sf__group-item--destination",
+            )
             dep_ok = page.locator("#departure").is_visible()
             ret_ok = page.locator("#return").is_visible()
             actual_result = (
-                f"Origen y destino seleccionados. Campos ida/vuelta visibles: "
-                f"ida={dep_ok}, vuelta={ret_ok}."
+                f"Pasajeros={pax_set}, origen='{origin_val}', destino='{dest_val}'. "
+                f"Campos ida/vuelta visibles: ida={dep_ok}, vuelta={ret_ok}."
             )
-            log += "[ACTION] Origen/destino/pasajeros configurados\n"
+            log += f"[ACTION] Pax/origen/destino configurados -> {actual_result}\n"
+
+            # Verificacion 1: datos introducidos correctamente
+            origin_ok = bool(origin_hint) and origin_hint.lower() in origin_val.lower()
+            dest_ok = bool(dest_hint) and dest_hint.lower() in dest_val.lower()
+            data_ok = (pax_set == target_pax) and origin_ok and dest_ok
+            checks.append((
+                data_ok,
+                f"pasajeros={pax_set} (esperado {target_pax}), "
+                f"origen '{origin_val}' ({'ok' if origin_ok else 'NO coincide con ' + str(origin_hint)}), "
+                f"destino '{dest_val}' ({'ok' if dest_ok else 'NO coincide con ' + str(dest_hint)})",
+            ))
+            # Verificacion 2: aparecen los campos ida y vuelta
+            checks.append((dep_ok and ret_ok, f"ida visible={dep_ok}, vuelta visible={ret_ok}"))
 
         elif n == 3:
-            # Fechas y buscar vuelos
-            self._select_dates()
-            dep_val = page.locator("#departure").input_value() if page.locator("#departure").count() else ""
-            ret_val = page.locator("#return").input_value() if page.locator("#return").count() else ""
+            # Fechas y buscar vuelos segun los datos del paso
+            dep_date, ret_date = _parse_step_dates(step.action)
+            self._select_dates(dep_date, ret_date)
+            dep_val = self._read_input_value("#departure")
+            ret_val = self._read_input_value("#return")
             btn = page.locator("button:has-text('Buscar vuelos'):visible").first
             btn.click()
             page.wait_for_timeout(12000)
             actual_result = f"Busqueda enviada con fechas ida={dep_val} vuelta={ret_val}. URL resultados: {page.url}"
             log += "[ACTION] Fechas seleccionadas y clic en Buscar vuelos\n"
 
+            # Verificacion 1: las fechas introducidas son las esperadas
+            def _date_ok(field_val: str, target: Optional[date]) -> bool:
+                if not target or not field_val:
+                    return False
+                day_ok = f"{target.day:02d}" in field_val or f" {target.day} " in field_val
+                month_ok = _MESES_ABREV[target.month] in field_val.lower()
+                return day_ok and month_ok
+
+            dates_ok = _date_ok(dep_val, dep_date) and _date_ok(ret_val, ret_date)
+            checks.append((
+                dates_ok,
+                f"ida introducida='{dep_val}' (esperada {dep_date}), "
+                f"vuelta introducida='{ret_val}' (esperada {ret_date})",
+            ))
+            # Verificacion 2: ventana de seleccion de vuelos mostrada
+            flights_visible = page.locator("button.v7-c-flight-cta").count() > 0 or "booking/flights" in page.url
+            checks.append((flights_visible, f"tarjetas de vuelo visibles={page.locator('button.v7-c-flight-cta').count()}, url={page.url}"))
+
         elif n == 4:
-            # Vuelo ida y vuelta mas barato + continuar -> ventana de tarifas
+            # Vuelo ida y vuelta mas barato (2o en empate) + continuar -> ventana de tarifas
             self._click_cheapest_flights()
             cont = page.locator("a:visible:has-text('Continuar'), button:visible:has-text('Continuar')").first
             cont.click()
             page.wait_for_timeout(10000)
             body = page.inner_text("body")[:600]
-            actual_result = f"Vuelos mas baratos seleccionados y Continuar pulsado. Contenido tarifas visible: {'tarifa' in body.lower()}"
+            fares = page.locator(":text('Continuar por')").count()
+            actual_result = (
+                f"Vuelos seleccionados {self._picked_flights} y Continuar pulsado. "
+                f"Contenido tarifas visible: {'tarifa' in body.lower() or fares > 0}"
+            )
             log += "[ACTION] Seleccionados vuelos baratos ida/vuelta + Continuar\n"
+
+            # Verificacion 1: vuelos seleccionados con el criterio (mas barato, 2o en empate)
+            # y marcados por el sitio (v7-is-selected) tras el click
+            sel_ok = (
+                "ida" in self._picked_flights and "vuelta" in self._picked_flights
+                and all(v.get("marked") for v in self._picked_flights.values())
+            )
+            checks.append((
+                sel_ok,
+                f"ida={self._picked_flights.get('ida')}, vuelta={self._picked_flights.get('vuelta')} "
+                f"(precio EUR / nº empatados / posicion elegida / marcado por el sitio)",
+            ))
+            # Verificacion 2: ventana de seleccion de tarifas
+            fares_ok = fares > 0 or "tarifa" in body.lower()
+            checks.append((fares_ok, f"opciones de tarifa visibles={fares}, 'tarifa' en pagina={'tarifa' in body.lower()}"))
 
         else:
             # Ultimo paso: tarifa mas barata + continuar -> ventana pasajeros
@@ -365,7 +786,33 @@ class BrowserStepExecutor(BaseStepExecutor):
                     pass
             log += "[ACTION] Tarifa mas barata elegida + Continuar\n"
 
-        return actual_result, log
+            # Verificacion 1: ventana de informacion de pasajeros
+            pax_ok = "booking/passengers" in page.url
+            checks.append((pax_ok, f"url={page.url}"))
+
+        return actual_result, log, checks
+
+    def reset(self):
+        """Aislamiento total por caso: contexto de navegador nuevo (incognito).
+
+        Cierra el BrowserContext actual (cookies, storage, sesion y pagina) y
+        crea uno limpio navegando a base_url. Si el navegador aun no existe,
+        solo reinicia el estado interno y _ensure_browser hara el primer launch.
+        """
+        self._picked_flights = {}
+        self._step_count = 0
+        if self.context:
+            try:
+                self.context.close()
+            except Exception:
+                pass
+            self.context = None
+            self.page = None
+        if self.browser:
+            self.context = self.browser.new_context(viewport={"width": 1366, "height": 768})
+            self.page = self.context.new_page()
+            self.page.goto(self.base_url, wait_until="domcontentloaded", timeout=30000)
+            self._handle_preconditions()
 
     def cleanup(self):
         if self.context:
