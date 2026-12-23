@@ -113,6 +113,9 @@ class BrowserStepExecutor(BaseStepExecutor):
         self._is_volotea = "volotea" in base_url
         # Estado interno para verificaciones del flujo de reserva
         self._picked_flights: dict = {}
+        # Datos introducidos en pasos previos (pax/origen/destino/fechas) para
+        # verificaciones cruzadas en pasos posteriores (ej. desglose de precio)
+        self._search_ctx: dict = {}
 
     def _ensure_browser(self):
         if not self.page:
@@ -437,7 +440,9 @@ class BrowserStepExecutor(BaseStepExecutor):
         status = ExecutionStatus.PASSED
         actual_result = ""
         log = f"[INFO] Paso {step.step_number}: {step.action}\n"
-        checks: List[Tuple[bool, str]] = []
+        # checks: (ok, detalle, keywords) — las keywords guian el emparejamiento
+        # de cada linea del resultado esperado con su comprobacion mas afin
+        checks: List[Tuple[bool, str, tuple]] = []
 
         try:
             if self._is_volotea:
@@ -558,7 +563,7 @@ class BrowserStepExecutor(BaseStepExecutor):
     @staticmethod
     def _build_verifications(
         step: TestStep,
-        checks: List[Tuple[bool, str]],
+        checks: List[Tuple[bool, str, tuple]],
         failure_detail: Optional[str] = None,
     ) -> Tuple[List[StepVerification], List[str]]:
         """Empareja por orden cada linea del resultado esperado con su comprobacion.
@@ -569,6 +574,7 @@ class BrowserStepExecutor(BaseStepExecutor):
         verifications: List[StepVerification] = []
         log_lines: List[str] = []
         stop = failure_detail is not None
+        used: set = set()
         for i, line in enumerate(expected_check_lines(step)):
             if stop:
                 verifications.append(
@@ -579,14 +585,19 @@ class BrowserStepExecutor(BaseStepExecutor):
                     )
                 )
                 continue
-            if i < len(checks):
-                ok, detail = checks[i]
-                st = ExecutionStatus.PASSED if ok else ExecutionStatus.FAILED
-                verifications.append(StepVerification(check=line, status=st, detail=detail))
-                log_lines.append(f"[VERIFY:{st.value}] {line} -> {detail}\n")
-                if not ok:
-                    stop = True
-            else:
+            # Emparejar la linea con el check mas afin por keywords; si ninguno
+            # coincide se consume el siguiente check libre por orden (fallback)
+            line_l = line.lower()
+            best_idx, best_score = -1, 0
+            for j, (_, _, kws) in enumerate(checks):
+                if j in used:
+                    continue
+                score = sum(1 for k in kws if k in line_l)
+                if score > best_score:
+                    best_idx, best_score = j, score
+            if best_idx < 0:
+                best_idx = next((j for j in range(len(checks)) if j not in used), -1)
+            if best_idx < 0:
                 verifications.append(
                     StepVerification(
                         check=line,
@@ -594,6 +605,14 @@ class BrowserStepExecutor(BaseStepExecutor):
                         detail="Sin asercion implementada para esta verificacion",
                     )
                 )
+                continue
+            used.add(best_idx)
+            ok, detail, _ = checks[best_idx]
+            st = ExecutionStatus.PASSED if ok else ExecutionStatus.FAILED
+            verifications.append(StepVerification(check=line, status=st, detail=detail))
+            log_lines.append(f"[VERIFY:{st.value}] {line} -> {detail}\n")
+            if not ok:
+                stop = True
         if failure_detail and not verifications:
             verifications.append(
                 StepVerification(
@@ -613,12 +632,13 @@ class BrowserStepExecutor(BaseStepExecutor):
     def _execute_volotea_step(self, step: TestStep, action_lower: str, actual_result: str, log: str):
         """Ejecuta el paso del flujo Volotea.
 
-        Devuelve (actual_result, log, checks) donde checks es la lista ordenada de
-        (ok, detalle) emparejada con las lineas del resultado esperado.
+        Devuelve (actual_result, log, checks) donde checks es la lista de
+        (ok, detalle, keywords) emparejada por keywords con las lineas del
+        resultado esperado.
         """
         page = self.page
         n = step.step_number
-        checks: List[Tuple[bool, str]] = []
+        checks: List[Tuple[bool, str, tuple]] = []
 
         if n == 1:
             # Pestana Vuelos: NO se clica el enlace de navegacion (abriria el
@@ -645,13 +665,14 @@ class BrowserStepExecutor(BaseStepExecutor):
             log += f"[ACTION] Pestana vuelos verificada (active={tab_ok}, form={form_ok})\n"
 
             # Verificacion 1: pestana VUELOS marcada como activa (clase v7-is-active)
-            checks.append((tab_ok, f"Pestana con estado activo (v7-is-active) sobre VUELOS: {tab_ok}"))
+            checks.append((tab_ok, f"Pestana con estado activo (v7-is-active) sobre VUELOS: {tab_ok}", ("pestana", "vuelos", "raya", "seleccionada")))
 
         elif n == 2:
             # Pasajeros + origen + destino segun los datos del paso
             target_pax = _parse_pax_count(step.action) or 1
             origin_hint = _parse_city(step.action, "origen")
             dest_hint = _parse_city(step.action, "destino")
+            self._search_ctx = {"pax": target_pax, "origin": origin_hint, "dest": dest_hint}
 
             pax_set: Optional[int] = None
             try:
@@ -697,13 +718,15 @@ class BrowserStepExecutor(BaseStepExecutor):
                 f"pasajeros={pax_set} (esperado {target_pax}), "
                 f"origen '{origin_val}' ({'ok' if origin_ok else 'NO coincide con ' + str(origin_hint)}), "
                 f"destino '{dest_val}' ({'ok' if dest_ok else 'NO coincide con ' + str(dest_hint)})",
+                ("pasajero", "origen", "destino", "introducid"),
             ))
             # Verificacion 2: aparecen los campos ida y vuelta
-            checks.append((dep_ok and ret_ok, f"ida visible={dep_ok}, vuelta visible={ret_ok}"))
+            checks.append((dep_ok and ret_ok, f"ida visible={dep_ok}, vuelta visible={ret_ok}", ("campo", "aparecen", "ida", "vuelta")))
 
         elif n == 3:
             # Fechas y buscar vuelos segun los datos del paso
             dep_date, ret_date = _parse_step_dates(step.action)
+            self._search_ctx.update({"dep": dep_date, "ret": ret_date})
             self._select_dates(dep_date, ret_date)
             dep_val = self._read_input_value("#departure")
             ret_val = self._read_input_value("#return")
@@ -726,10 +749,11 @@ class BrowserStepExecutor(BaseStepExecutor):
                 dates_ok,
                 f"ida introducida='{dep_val}' (esperada {dep_date}), "
                 f"vuelta introducida='{ret_val}' (esperada {ret_date})",
+                ("fecha", "introducid"),
             ))
             # Verificacion 2: ventana de seleccion de vuelos mostrada
             flights_visible = page.locator("button.v7-c-flight-cta").count() > 0 or "booking/flights" in page.url
-            checks.append((flights_visible, f"tarjetas de vuelo visibles={page.locator('button.v7-c-flight-cta').count()}, url={page.url}"))
+            checks.append((flights_visible, f"tarjetas de vuelo visibles={page.locator('button.v7-c-flight-cta').count()}, url={page.url}", ("ventana", "vuelos", "seleccion")))
 
         elif n == 4:
             # Vuelo ida y vuelta mas barato (2o en empate) + continuar -> ventana de tarifas
@@ -755,13 +779,14 @@ class BrowserStepExecutor(BaseStepExecutor):
                 sel_ok,
                 f"ida={self._picked_flights.get('ida')}, vuelta={self._picked_flights.get('vuelta')} "
                 f"(precio EUR / nº empatados / posicion elegida / marcado por el sitio)",
+                ("vuelo", "criterio", "seleccionad"),
             ))
             # Verificacion 2: ventana de seleccion de tarifas
             fares_ok = fares > 0 or "tarifa" in body.lower()
-            checks.append((fares_ok, f"opciones de tarifa visibles={fares}, 'tarifa' en pagina={'tarifa' in body.lower()}"))
+            checks.append((fares_ok, f"opciones de tarifa visibles={fares}, 'tarifa' en pagina={'tarifa' in body.lower()}", ("tarifa", "ventana")))
 
-        else:
-            # Ultimo paso: tarifa mas barata + continuar -> ventana pasajeros
+        elif n == 5:
+            # Tarifa mas barata + continuar -> ventana pasajeros
             fare_btns = page.locator(":text('Continuar por')")
             best = None
             for i in range(fare_btns.count()):
@@ -788,7 +813,78 @@ class BrowserStepExecutor(BaseStepExecutor):
 
             # Verificacion 1: ventana de informacion de pasajeros
             pax_ok = "booking/passengers" in page.url
-            checks.append((pax_ok, f"url={page.url}"))
+            checks.append((pax_ok, f"url={page.url}", ("pasajero", "informaci", "ventana")))
+
+        elif n == 6:
+            # Boton TOTAL -> popin 'CARRITO DE LA COMPRA' con el desglose de precio
+            btn = page.locator("button.v7-totalizer:visible").first
+            btn.click(timeout=8000)
+            page.wait_for_timeout(2000)
+            summary = page.locator(".v7-summary:visible").first
+            panel_txt = " ".join((summary.inner_text() or "").split()) if summary.count() else ""
+            full_txt = f"{' '.join(page.inner_text('body').split())} {panel_txt}"
+            actual_result = f"Boton TOTAL pulsado; desglose visible: {panel_txt[:200]}"
+            log += "[ACTION] Click en boton TOTAL -> popin 'CARRITO DE LA COMPRA'\n"
+
+            def _money(pat: str) -> Optional[float]:
+                m = re.search(pat, panel_txt, flags=re.IGNORECASE)
+                return float(m.group(1).replace(",", ".")) if m else None
+
+            leg_out = _money(r"Vuelo ida.*?(\d+,\d+)\s*€")
+            leg_ret = _money(r"Vuelo vuelta.*?(\d+,\d+)\s*€")
+            subtotal = _money(r"SUBTOTAL\s*(\d+,\d+)\s*€")
+            savings = _money(r"Ahorros[^€]*?(-?\d+,\d+)\s*€") or 0.0
+            fees = _money(r"Gastos de gesti[oó]n\s*(-?\d+,\d+)\s*€") or 0.0
+            totals = re.findall(r"TOTAL\s*(\d+,\d+)\s*€", panel_txt)
+            total = float(totals[-1].replace(",", ".")) if totals else None
+
+            legs_sum = round(leg_out + leg_ret, 2) if leg_out is not None and leg_ret is not None else None
+            if legs_sum is not None and total is not None:
+                if subtotal is not None:
+                    # ida+vuelta = SUBTOTAL; SUBTOTAL + ajustes (ahorros/gastos) = TOTAL
+                    price_ok = abs(legs_sum - subtotal) < 0.05 and abs(subtotal + savings + fees - total) < 0.05
+                else:
+                    price_ok = abs(legs_sum - total) < 0.05
+            else:
+                price_ok = False
+            checks.append((
+                price_ok,
+                f"ida={leg_out}€ + vuelta={leg_ret}€ = {legs_sum}€ "
+                f"(SUBTOTAL={subtotal}€), ahorros={savings}€ gastos={fees}€ -> TOTAL={total}€",
+                ("precio", "suma"),
+            ))
+
+            # Verificaciones de caracteristicas frente a lo introducido en pasos 2-3
+            ctx = self._search_ctx
+            t = full_txt.lower()
+
+            def _date_in(d: Optional[date]) -> bool:
+                if not d:
+                    return False
+                mon, mon_full = _MESES_ABREV[d.month], _MESES_ES[d.month].lower()
+                return any(f"{dd} {mm}" in t for dd in (f"{d.day:02d}", str(d.day)) for mm in (mon, mon_full))
+
+            origin_ok = bool(ctx.get("origin")) and ctx["origin"].lower() in t
+            dest_ok = bool(ctx.get("dest")) and ctx["dest"].lower() in t
+            dep_in = _date_in(ctx.get("dep"))
+            ret_in = _date_in(ctx.get("ret"))
+            pax_n = ctx.get("pax")
+            pax_ok = bool(pax_n) and f"{pax_n} pasajero" in t
+            checks.append((all([origin_ok, dest_ok, dep_in, ret_in, pax_ok]),
+                           f"origen={origin_ok} destino={dest_ok} ida={dep_in} vuelta={ret_in} pax={pax_ok}",
+                           ("caracter",)))
+            checks.append((origin_ok, f"origen '{ctx.get('origin')}' presente={origin_ok}", ("origen",)))
+            checks.append((dest_ok, f"destino '{ctx.get('dest')}' presente={dest_ok}", ("destino",)))
+            checks.append((dep_in, f"fecha ida {ctx.get('dep')} presente={dep_in}", ("ida",)))
+            checks.append((ret_in, f"fecha vuelta {ctx.get('ret')} presente={ret_in}", ("vuelta",)))
+            checks.append((pax_ok, f"{pax_n} pasajeros presente={pax_ok}", ("pasajero",)))
+
+        else:
+            # Paso sin logica especifica: no se ejecuta nada y el paso se marca
+            # FAILED explicitamente (fail-fast) en lugar de ejecutar algo incorrecto
+            actual_result = f"Paso {n} sin logica especifica implementada en el flujo Volotea."
+            log += f"[WARN] {actual_result}\n"
+            checks.append((False, f"paso {n} sin accion/asercion implementada", ("paso",)))
 
         return actual_result, log, checks
 
@@ -800,6 +896,7 @@ class BrowserStepExecutor(BaseStepExecutor):
         solo reinicia el estado interno y _ensure_browser hara el primer launch.
         """
         self._picked_flights = {}
+        self._search_ctx = {}
         self._step_count = 0
         if self.context:
             try:
